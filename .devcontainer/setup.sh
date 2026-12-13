@@ -18,6 +18,22 @@ else
     echo "→ Trivy already installed — skipping."
 fi
 
+# cosign signs the released image in docker-publish.yml; having it locally lets
+# contributors verify published signatures. Skip if already present.
+if ! command -v cosign >/dev/null 2>&1; then
+    echo "→ Installing cosign…"
+    _arch=$(dpkg --print-architecture 2>/dev/null || echo amd64)
+    if curl -sSfL "https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-${_arch}" \
+        -o /tmp/cosign; then
+        sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
+        rm -f /tmp/cosign
+    else
+        echo "  cosign download failed — skipping."
+    fi
+else
+    echo "→ cosign already installed — skipping."
+fi
+
 # ── Dev tools ─────────────────────────────────────────────────────────────────
 echo "→ Installing dev tools (npm install)…"
 # node_modules and package-lock.json may be owned by root if a prior container
@@ -111,3 +127,4 @@ echo "   docker     : $(docker --version 2>/dev/null || echo 'not available')"
 echo "   compose    : $(docker compose version 2>/dev/null | head -1 || echo 'not available')"
 echo "   shellcheck : $(shellcheck --version 2>/dev/null | sed -n 's/^version: //p' || echo 'not installed')"
 echo "   trivy      : $(trivy --version 2>/dev/null | head -1 || echo 'not installed')"
+echo "   cosign     : $(cosign version 2>/dev/null | sed -n 's/^GitVersion: *//p' || echo 'not installed')"
