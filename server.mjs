@@ -44,8 +44,7 @@ function readToken() {
 
 // ---------- HTTPS helpers ----------
 
-async function fetchFromOpenRouter(path, queryString) {
-  const token = readToken();
+async function fetchFromOpenRouter(path, queryString, token = readToken()) {
   if (!token) {
     throw new Error("OPENROUTER_MGMT_TOKEN_FILE not found or empty");
   }
@@ -169,6 +168,12 @@ function monthIntersectsActivityWindow(year, month) {
   );
 }
 
+// First UTC day /activity still has data for. Older days are not fetched and are
+// dropped from the cache.
+function activityWindowStart(now = new Date()) {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 29));
+}
+
 // ---------- Activity cache ----------
 
 // In-memory only, so it starts empty after a restart. Holds the raw /activity
@@ -177,31 +182,61 @@ const activityCache = new Map();
 // Upstream requests currently in flight, shared by concurrent identical lookups.
 const pendingActivity = new Map();
 
+const NUMERIC_FIELDS = [
+  "requests",
+  "prompt_tokens",
+  "completion_tokens",
+  "reasoning_tokens",
+  "usage",
+];
+
+// Checks the fields addUsageEntry() reads. All are optional there, so each may be
+// absent or null.
+function isCacheableEntry(entry) {
+  return (
+    entry !== null &&
+    typeof entry === "object" &&
+    !Array.isArray(entry) &&
+    ["model", "provider_name"].every(
+      (field) => entry[field] == null || typeof entry[field] === "string"
+    ) &&
+    NUMERIC_FIELDS.every((field) => entry[field] == null || Number.isFinite(entry[field]))
+  );
+}
+
 // `settled` is true for days before yesterday. Yesterday's figures may still
 // change upstream, so they are fetched again on every request.
 async function getActivity(date, apiKeyHash, settled) {
   // A replaced token may belong to another account, so it is part of the key.
+  // The token is read once so the fingerprint matches the Authorization header.
+  const token = readToken();
   const tokenId = createHash("sha256")
-    .update(readToken() ?? "")
+    .update(token ?? "")
     .digest("hex");
   const key = JSON.stringify([tokenId, date, apiKeyHash ?? null]);
 
   if (settled && activityCache.has(key)) return activityCache.get(key).entries;
 
-  if (!pendingActivity.has(key)) {
-    const request = fetchFromOpenRouter(`/activity`, activityQuery(date, apiKeyHash))
+  // A request started while the day was still yesterday may return early figures,
+  // so a settled lookup must not join it.
+  const pendingKey = JSON.stringify([key, settled]);
+
+  if (!pendingActivity.has(pendingKey)) {
+    const request = fetchFromOpenRouter(`/activity`, activityQuery(date, apiKeyHash), token)
       .then((result) => {
         if (!result || !Array.isArray(result.data)) return [];
         const entries = result.data;
-        if (settled && entries.every((entry) => entry && typeof entry === "object")) {
+        // The window may have moved on while the request was in flight.
+        const retained = date >= formatDateUTC(activityWindowStart());
+        if (settled && retained && entries.every(isCacheableEntry)) {
           activityCache.set(key, { date, entries });
         }
         return entries;
       })
-      .finally(() => pendingActivity.delete(key));
-    pendingActivity.set(key, request);
+      .finally(() => pendingActivity.delete(pendingKey));
+    pendingActivity.set(pendingKey, request);
   }
-  return pendingActivity.get(key);
+  return pendingActivity.get(pendingKey);
 }
 
 function evictActivityBefore(date) {
@@ -244,8 +279,7 @@ async function getUsageForActivity(year, month, apiKeyHash) {
   const dayMap = {};
 
   // Fetch only the last 30 days (OpenRouter limit)
-  const thirtyDaysAgo = new Date(today);
-  thirtyDaysAgo.setUTCDate(thirtyDaysAgo.getUTCDate() - 29);
+  const thirtyDaysAgo = activityWindowStart(now);
   evictActivityBefore(formatDateUTC(thirtyDaysAgo));
 
   for (const dateStr of requestedDates) {

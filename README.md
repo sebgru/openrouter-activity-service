@@ -27,8 +27,8 @@ documented `/keys` response is a single data array, so no pagination is used.
 Activity for days before yesterday (UTC) is cached in memory, per day and per API
 key (plus the unfiltered total), and dropped once the day leaves the activity
 window. Yesterday is fetched on every request because its figures may still
-change. Errors and malformed responses are not cached, and `/keys` and `/balance`
-are always live. The cache is empty after a restart, so the first `/usage` call
+change. Errors, malformed responses and rows with unexpected field types are not
+cached, and `/keys` and `/balance` are always live. The cache is empty after a restart, so the first `/usage` call
 is as slow as an uncached one.
 
 **Response:**

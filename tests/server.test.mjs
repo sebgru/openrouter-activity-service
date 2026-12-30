@@ -839,4 +839,101 @@ describe("activity cache", () => {
     readFileSync.mockReturnValue("");
     await expect(getUsage(2026, 5)).rejects.toThrow("not found or empty");
   });
+
+  it("caches rows under the token that was actually sent when it rotates mid-lookup", async () => {
+    let reads = 0;
+    readFileSync.mockImplementation(() => (++reads === 1 ? "old-token" : "new-token"));
+    await getUsage(2026, 5);
+    const sentFor = (date) =>
+      mockFetch.mock.calls
+        .filter(([url]) => url.searchParams.get("date") === date)
+        .map(([, init]) => init.headers.Authorization);
+    expect(sentFor("2026-05-01")).toEqual(["Bearer old-token"]);
+
+    // The first day was fetched for the old account, so the new one must refetch it.
+    mockFetch.mockClear();
+    await getUsage(2026, 5);
+    expect(sentFor("2026-05-01")).toEqual(["Bearer new-token"]);
+  });
+
+  it("does not join a request started before the day was finished", async () => {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    activity = async (url) => {
+      if (url.searchParams.get("date") !== "2026-05-19") return reply({ data: [entryFor(url)] });
+      if (activityCalls().filter((date) => date === "2026-05-19").length > 1) {
+        return reply({ data: [{ ...entryFor(url), requests: 7 }] });
+      }
+      await held;
+      return reply({ data: [entryFor(url)] });
+    };
+    const before = getUsage(2026, 5);
+    await vi.waitFor(() => expect(activityCalls()).toContain("2026-05-19"));
+
+    vi.setSystemTime(new Date("2026-05-21T00:00:01Z"));
+    const after = getUsage(2026, 5);
+    // Give the second lookup time to reach the held day before releasing it.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+
+    const [, result] = await Promise.all([before, after]);
+    expect(result.days.find((day) => day.date === "2026-05-19").requests).toBe(7);
+  });
+
+  it.each([
+    ["a numeric string", { requests: "7" }],
+    ["a boolean count", { prompt_tokens: true }],
+    ["a string cost", { usage: "0.1" }],
+    ["a numeric model", { model: 4 }],
+    ["an object provider", { provider_name: {} }],
+  ])("does not cache a row with %s", async (_name, fields) => {
+    activity = (url) => reply({ data: [{ ...entryFor(url), ...fields }] });
+    await getUsage(2026, 5);
+    expect(activityCacheDates()).toEqual([]);
+
+    mockFetch.mockClear();
+    await getUsage(2026, 5);
+    expect(activityCalls()).toHaveLength(19);
+  });
+
+  it.each([
+    ["absent", {}],
+    [
+      "null",
+      {
+        model: null,
+        provider_name: null,
+        requests: null,
+        prompt_tokens: null,
+        completion_tokens: null,
+        reasoning_tokens: null,
+        usage: null,
+      },
+    ],
+  ])("caches a row whose optional fields are %s", async (_name, row) => {
+    activity = () => reply({ data: [row] });
+    await getUsage(2026, 5);
+    mockFetch.mockClear();
+    await getUsage(2026, 5);
+    expect(activityCalls()).toEqual(["2026-05-19"]);
+  });
+
+  it("does not re-insert a day evicted while its request was in flight", async () => {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    activity = async (url) => {
+      if (url.searchParams.get("date") === "2026-04-21") await held;
+      return reply({ data: [entryFor(url)] });
+    };
+    const slow = getUsage(2026, 4);
+    await vi.waitFor(() => expect(activityCalls()).toContain("2026-04-21"));
+
+    vi.setSystemTime(new Date("2026-05-21T00:00:01Z"));
+    await getUsage(2020, 1);
+    release();
+    await slow;
+
+    expect(activityCacheDates()).not.toContain("2026-04-21");
+    expect(activityCacheDates()).toContain("2026-04-22");
+  });
 });
