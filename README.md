@@ -234,7 +234,7 @@ curl http://localhost:8767/balance
 
 ## CI/CD
 
-- **CI** (`ci.yml`): Prettier formatting check, ESLint, Vitest unit tests with coverage (≥ 80%), Codecov upload, Trivy container security scan
+- **CI** (`ci.yml`): Prettier formatting check, ESLint, Vitest unit tests with coverage (≥ 95%), Codecov upload, Trivy container security scan
 - **docker build** (`docker-image.yml`): verifies clean Docker build on every push/PR
 - **docker publish** (`docker-publish.yml`): on version tags (`v*.*.*`), builds and publishes to `ghcr.io/sebgru/openrouter-activity-service` with cosign image signing
 
