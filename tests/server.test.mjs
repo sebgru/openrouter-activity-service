@@ -5,7 +5,7 @@
  * without making real network calls.
  */
 
-import { vi, describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { vi, describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 
 // ── Keep real fetch before any mocks overwrite it ───────────────────────────
 const originalFetch = global.fetch;
@@ -32,6 +32,8 @@ import {
   getUsage,
   getApiKeys,
   activityQuery,
+  activityCacheDates,
+  clearActivityCache,
   createServer,
   PORT,
   TOKEN_FILE,
@@ -84,6 +86,9 @@ async function httpGet(baseUrl, path) {
     raw: text,
   };
 }
+
+// Cached activity must not leak from one test into the next.
+beforeEach(() => clearActivityCache());
 
 // ── daysInMonth ──────────────────────────────────────────────────────────────
 
@@ -674,5 +679,164 @@ describe("HTTP routes", () => {
     expect(dockerfile).toContain("OPENROUTER_ACTIVITY_PORT");
     // Must not hardcode the port in the healthcheck
     expect(dockerfile).not.toContain("127.0.0.1:8767/health");
+  });
+});
+
+// ── Activity cache ───────────────────────────────────────────────────────────
+
+describe("activity cache", () => {
+  // Fixed clock: today is 2026-05-20, so the window is 04-21 .. 05-19.
+  const finishedDays = Array.from(
+    { length: 18 },
+    (_, i) => `2026-05-${String(i + 1).padStart(2, "0")}`
+  );
+  let keys;
+  let activity;
+
+  const reply = (payload) => ({ ok: true, status: 200, text: async () => JSON.stringify(payload) });
+  const entryFor = (url) => ({
+    model: "openai/gpt-4.1",
+    provider_name: "OpenAI",
+    requests: url.searchParams.get("api_key_hash") === "hash-b" ? 2 : 1,
+    prompt_tokens: 10,
+    completion_tokens: 5,
+    reasoning_tokens: 1,
+    usage: 0.1,
+  });
+  const activityCalls = (hash = null) =>
+    mockFetch.mock.calls
+      .map(([url]) => url)
+      .filter(
+        (url) =>
+          url.pathname === "/api/v1/activity" && url.searchParams.get("api_key_hash") === hash
+      )
+      .map((url) => url.searchParams.get("date"));
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-05-20T12:00:00Z"));
+    vi.clearAllMocks();
+    mockFetch.mockReset();
+    readFileSync.mockReturnValue("test-token");
+    keys = [];
+    activity = (url) => reply({ data: [entryFor(url)] });
+    mockFetch.mockImplementation(async (url) =>
+      url.pathname === "/api/v1/keys" ? reply({ data: keys }) : activity(url)
+    );
+  });
+
+  afterEach(() => vi.useRealTimers());
+
+  it("refetches only yesterday and returns identical output", async () => {
+    keys = [{ label: "A", hash: "hash-a" }];
+    const uncached = await getUsage(2026, 5);
+    mockFetch.mockClear();
+    const cached = await getUsage(2026, 5);
+    const cachedAgain = await getUsage(2026, 5);
+
+    expect(JSON.stringify(cached)).toBe(JSON.stringify(uncached));
+    expect(JSON.stringify(cachedAgain)).toBe(JSON.stringify(uncached));
+    expect(activityCalls()).toEqual(["2026-05-19", "2026-05-19"]);
+    expect(activityCalls("hash-a")).toEqual(["2026-05-19", "2026-05-19"]);
+  });
+
+  it("keeps /keys live", async () => {
+    keys = [{ label: "A", hash: "hash-a", usage_daily: 1 }];
+    await getUsage(2026, 5);
+    keys = [{ label: "A", hash: "hash-a", usage_daily: 2 }];
+    const result = await getUsage(2026, 5);
+    expect(result.apiKeys[0].currentDay.cost).toBe(2);
+  });
+
+  it("caches each API key separately from the others and from the total", async () => {
+    keys = [{ label: "A", hash: "hash-a" }];
+    await getUsage(2026, 5);
+    keys = [
+      { label: "A", hash: "hash-a" },
+      { label: "B", hash: "hash-b" },
+    ];
+    mockFetch.mockClear();
+    const result = await getUsage(2026, 5);
+
+    expect(activityCalls("hash-a")).toEqual(["2026-05-19"]);
+    expect(activityCalls("hash-b")).toEqual([...finishedDays, "2026-05-19"]);
+    expect(result.totalRequests).toBe(19);
+    expect(result.apiKeys.map((key) => key.totalRequests)).toEqual([19, 38]);
+  });
+
+  it("picks up late figures for yesterday, then stores the day once it is older", async () => {
+    await getUsage(2026, 5);
+    activity = (url) => reply({ data: [{ ...entryFor(url), requests: 7 }] });
+    const settling = await getUsage(2026, 5);
+    expect(settling.yesterday.requests).toBe(7);
+    expect(activityCacheDates()).not.toContain("2026-05-19");
+
+    vi.setSystemTime(new Date("2026-05-21T00:00:01Z"));
+    mockFetch.mockClear();
+    await getUsage(2026, 5);
+    expect(activityCalls()).toEqual(["2026-05-19", "2026-05-20"]);
+
+    mockFetch.mockClear();
+    const result = await getUsage(2026, 5);
+    expect(activityCalls()).toEqual(["2026-05-20"]);
+    expect(result.days.find((day) => day.date === "2026-05-19").requests).toBe(7);
+  });
+
+  it.each([
+    ["an HTTP error", () => ({ ok: false, status: 500, text: async () => "boom" })],
+    ["invalid JSON", () => ({ ok: true, status: 200, text: async () => "not-json" })],
+    ["a missing data array", () => reply({ error: "nope" })],
+    ["a non-array data field", () => reply({ data: {} })],
+    ["a null entry", () => reply({ data: [null] })],
+  ])("does not cache %s", async (_name, badResponse) => {
+    activity = badResponse;
+    await getUsage(2026, 5);
+    expect(activityCacheDates()).toEqual([]);
+
+    activity = (url) => reply({ data: [entryFor(url)] });
+    mockFetch.mockClear();
+    const result = await getUsage(2026, 5);
+    expect(activityCalls()).toHaveLength(19);
+    expect(result.totalRequests).toBe(19);
+    expect(result.errors).toBeUndefined();
+  });
+
+  it("caches a valid empty day", async () => {
+    activity = () => reply({ data: [] });
+    await getUsage(2026, 5);
+    mockFetch.mockClear();
+    await getUsage(2026, 5);
+    expect(activityCalls()).toEqual(["2026-05-19"]);
+  });
+
+  it("evicts days that have left the 30-day window", async () => {
+    await getUsage(2026, 4);
+    await getUsage(2026, 5);
+    expect(activityCacheDates()).toContain("2026-04-21");
+
+    vi.setSystemTime(new Date("2026-05-23T12:00:00Z"));
+    await getUsage(2020, 1);
+    const dates = activityCacheDates().sort();
+    expect(dates[0]).toBe("2026-04-24");
+    expect(dates).toHaveLength(25);
+  });
+
+  it("shares upstream requests between concurrent identical calls", async () => {
+    keys = [{ label: "A", hash: "hash-a" }];
+    const [first, second] = await Promise.all([getUsage(2026, 5), getUsage(2026, 5)]);
+    expect(second).toEqual(first);
+    expect(activityCalls()).toHaveLength(19);
+    expect(activityCalls("hash-a")).toHaveLength(19);
+  });
+
+  it("does not serve cached days after the token is replaced or removed", async () => {
+    await getUsage(2026, 5);
+    readFileSync.mockReturnValue("other-token");
+    mockFetch.mockClear();
+    await getUsage(2026, 5);
+    expect(activityCalls()).toHaveLength(19);
+
+    readFileSync.mockReturnValue("");
+    await expect(getUsage(2026, 5)).rejects.toThrow("not found or empty");
   });
 });

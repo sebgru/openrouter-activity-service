@@ -21,6 +21,7 @@
 //     - /keys read — list ordinary API keys for the per-key usage breakdown
 
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { URL, fileURLToPath } from "node:url";
 
@@ -168,6 +169,58 @@ function monthIntersectsActivityWindow(year, month) {
   );
 }
 
+// ---------- Activity cache ----------
+
+// In-memory only, so it starts empty after a restart. Holds the raw /activity
+// entries of finished days; aggregation reads them and never modifies them.
+const activityCache = new Map();
+// Upstream requests currently in flight, shared by concurrent identical lookups.
+const pendingActivity = new Map();
+
+// `settled` is true for days before yesterday. Yesterday's figures may still
+// change upstream, so they are fetched again on every request.
+async function getActivity(date, apiKeyHash, settled) {
+  // A replaced token may belong to another account, so it is part of the key.
+  const tokenId = createHash("sha256")
+    .update(readToken() ?? "")
+    .digest("hex");
+  const key = JSON.stringify([tokenId, date, apiKeyHash ?? null]);
+
+  if (settled && activityCache.has(key)) return activityCache.get(key).entries;
+
+  if (!pendingActivity.has(key)) {
+    const request = fetchFromOpenRouter(`/activity`, activityQuery(date, apiKeyHash))
+      .then((result) => {
+        if (!result || !Array.isArray(result.data)) return [];
+        const entries = result.data;
+        if (settled && entries.every((entry) => entry && typeof entry === "object")) {
+          activityCache.set(key, { date, entries });
+        }
+        return entries;
+      })
+      .finally(() => pendingActivity.delete(key));
+    pendingActivity.set(key, request);
+  }
+  return pendingActivity.get(key);
+}
+
+function evictActivityBefore(date) {
+  for (const [key, cached] of activityCache) {
+    if (cached.date < date) activityCache.delete(key);
+  }
+}
+
+function activityCacheDates() {
+  return Array.from(activityCache.values(), (cached) => cached.date);
+}
+
+function clearActivityCache() {
+  activityCache.clear();
+  pendingActivity.clear();
+}
+
+// ---------- Monthly usage ----------
+
 async function getUsageForActivity(year, month, apiKeyHash) {
   const totalDays = daysInMonth(year, month);
   const now = new Date();
@@ -193,6 +246,7 @@ async function getUsageForActivity(year, month, apiKeyHash) {
   // Fetch only the last 30 days (OpenRouter limit)
   const thirtyDaysAgo = new Date(today);
   thirtyDaysAgo.setUTCDate(thirtyDaysAgo.getUTCDate() - 29);
+  evictActivityBefore(formatDateUTC(thirtyDaysAgo));
 
   for (const dateStr of requestedDates) {
     const dt = new Date(dateStr + "T00:00:00Z");
@@ -200,11 +254,9 @@ async function getUsageForActivity(year, month, apiKeyHash) {
 
     try {
       const dayBucket = createUsageBucket();
-      const result = await fetchFromOpenRouter(`/activity`, activityQuery(dateStr, apiKeyHash));
-      if (result && Array.isArray(result.data)) {
-        for (const entry of result.data) {
-          addUsageEntry(dayBucket, entry);
-        }
+      const entries = await getActivity(dateStr, apiKeyHash, dateStr < yesterdayStr);
+      for (const entry of entries) {
+        addUsageEntry(dayBucket, entry);
       }
       dayMap[dateStr] = dayBucket;
     } catch (err) {
@@ -421,6 +473,8 @@ export {
   getApiKeys,
   activityQuery,
   getBalance,
+  activityCacheDates,
+  clearActivityCache,
   sendJSON,
   sendError,
   PORT,

@@ -22,6 +22,15 @@ It contains only the label and hash returned by OpenRouter, never an API-key
 secret. Per-key activity is limited to OpenRouter's last-30-days window. The
 documented `/keys` response is a single data array, so no pagination is used.
 
+#### Caching of finished days
+
+Activity for days before yesterday (UTC) is cached in memory, per day and per API
+key (plus the unfiltered total), and dropped once the day leaves the activity
+window. Yesterday is fetched on every request because its figures may still
+change. Errors and malformed responses are not cached, and `/keys` and `/balance`
+are always live. The cache is empty after a restart, so the first `/usage` call
+is as slow as an uncached one.
+
 **Response:**
 
 ```json
